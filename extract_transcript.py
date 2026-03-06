@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
 YouTube Transcript Extractor
-Extracts the title, upload date, and transcript from a YouTube video
-and saves it to a Word (.docx) document.
+Extracts the title, upload date, and transcript from up to 10 YouTube videos
+and appends each one to a single Word (.docx) file.
 
 Usage:
-  python3 extract_transcript.py <YouTube URL> [output.docx]
-  python3 extract_transcript.py <YouTube URL> [output.docx] --title "My Title" --date "2024-01-01"
+  python3 extract_transcript.py <URL1> [URL2 ... URL10] [--output transcripts.docx]
+  python3 extract_transcript.py <URL> --title "My Title" --date "2024-01-01"
 """
 
+import os
 import sys
 import re
 import json
@@ -22,10 +23,11 @@ from youtube_transcript_api import YouTubeTranscriptApi
 from docx import Document
 from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
+from docx.oxml import OxmlElement
 
 
 def get_video_id(url: str) -> str:
-    """Extract video ID from a YouTube URL."""
     patterns = [
         r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})",
         r"(?:embed/)([A-Za-z0-9_-]{11})",
@@ -38,8 +40,6 @@ def get_video_id(url: str) -> str:
 
 
 def get_video_metadata(url: str) -> dict | None:
-    """Fetch video title and upload date using yt-dlp. Returns None on failure."""
-    print("Fetching video metadata via yt-dlp...")
     try:
         result = subprocess.run(
             ["yt-dlp", "--dump-json", "--no-playlist", "--skip-download", url],
@@ -69,20 +69,12 @@ def get_video_metadata(url: str) -> dict | None:
 
 
 def _make_no_proxy_session() -> requests.Session:
-    """Return a requests Session that bypasses any system proxy."""
     session = requests.Session()
     session.proxies = {"http": None, "https": None}
-    # Also clear proxy env vars for this session
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        session.proxies.pop(key, None)
     return session
 
 
 def get_transcript(video_id: str) -> list[dict]:
-    """Fetch transcript entries for the given video ID."""
-    print("Fetching transcript...")
-    import os
-    # Temporarily clear proxy env vars so requests goes direct
     proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
     saved = {k: os.environ.pop(k, None) for k in proxy_keys}
     try:
@@ -93,105 +85,125 @@ def get_transcript(video_id: str) -> list[dict]:
         for k, v in saved.items():
             if v is not None:
                 os.environ[k] = v
-    return [{"start": s.start, "duration": s.duration, "text": s.text} for s in fetched]
+    return [{"text": s.text} for s in fetched]
 
 
-def format_timestamp(seconds: float) -> str:
-    """Convert seconds to HH:MM:SS or MM:SS."""
-    seconds = int(seconds)
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    s = seconds % 60
-    if h:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m}:{s:02d}"
+def _add_page_break(doc: Document) -> None:
+    """Insert a page break between videos."""
+    para = doc.add_paragraph()
+    run = para.add_run()
+    br = OxmlElement("w:br")
+    br.set(qn("w:type"), "page")
+    run._r.append(br)
 
 
-def build_docx(metadata: dict, transcript: list[dict], output_path: Path) -> None:
-    """Build and save a Word document with metadata and transcript."""
-    doc = Document()
-
-    # ── Title ──────────────────────────────────────────────────
+def append_video_to_doc(doc: Document, metadata: dict, transcript: list[dict]) -> None:
+    """Append one video's content (title, date, transcript) to an open Document."""
+    # Title
     title_para = doc.add_heading(metadata["title"], level=1)
     title_para.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
-    # ── Metadata block ─────────────────────────────────────────
+    # Channel + date
     if metadata.get("channel"):
-        meta = doc.add_paragraph()
-        meta.add_run("Channel: ").bold = True
-        meta.add_run(metadata["channel"])
+        p = doc.add_paragraph()
+        p.add_run("Channel: ").bold = True
+        p.add_run(metadata["channel"])
 
-    meta2 = doc.add_paragraph()
-    meta2.add_run("Published: ").bold = True
-    meta2.add_run(metadata["upload_date"])
+    p = doc.add_paragraph()
+    p.add_run("Published: ").bold = True
+    p.add_run(metadata["upload_date"])
 
     doc.add_paragraph()  # blank line
 
-    # ── Description ────────────────────────────────────────────
+    # Description
     if metadata.get("description", "").strip():
         doc.add_heading("Description", level=2)
         for line in metadata["description"].splitlines():
             doc.add_paragraph(line)
         doc.add_paragraph()
 
-    # ── Transcript ─────────────────────────────────────────────
+    # Transcript (no timestamps)
     doc.add_heading("Transcript", level=2)
-
     for entry in transcript:
-        ts = format_timestamp(entry["start"])
-        text = entry["text"].strip()
-        p = doc.add_paragraph(f"[{ts}]  {text}")
-        p.paragraph_format.space_after = Pt(0)
-
-    doc.save(output_path)
-    print(f"Saved: {output_path}")
+        p = doc.add_paragraph(entry["text"].strip())
+        p.paragraph_format.space_after = Pt(2)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract YouTube transcript to Word doc")
-    parser.add_argument("url", help="YouTube video URL")
-    parser.add_argument("output", nargs="?", help="Output .docx filename (optional)")
-    parser.add_argument("--title", help="Override video title (used when auto-fetch fails)")
-    parser.add_argument("--date",  help="Override publish date (used when auto-fetch fails)")
-    parser.add_argument("--channel", help="Override channel name")
+    parser = argparse.ArgumentParser(
+        description="Extract YouTube transcripts (up to 10 URLs) into one Word doc"
+    )
+    parser.add_argument("urls", nargs="+", metavar="URL", help="YouTube video URL(s), max 10")
+    parser.add_argument("--output", "-o", default="transcripts.docx", help="Output .docx file (default: transcripts.docx)")
+    parser.add_argument("--title", help="Override title (single-video mode only)")
+    parser.add_argument("--date",  help="Override publish date (single-video mode only)")
+    parser.add_argument("--channel", help="Override channel name (single-video mode only)")
     args = parser.parse_args()
 
-    video_id = get_video_id(args.url)
-    print(f"Video ID: {video_id}")
+    if len(args.urls) > 10:
+        print("Error: maximum 10 URLs at a time.")
+        sys.exit(1)
 
-    # Try auto-fetching metadata; fall back to CLI overrides
-    metadata = get_video_metadata(args.url)
-    if metadata is None:
-        print("  Falling back to provided/default metadata.")
-        metadata = {
-            "title": args.title or f"YouTube Video ({video_id})",
-            "upload_date": args.date or "Unknown Date",
-            "description": "",
-            "channel": args.channel or "",
-        }
+    output_path = Path(args.output)
+
+    # Load existing doc to append, or start fresh
+    if output_path.exists():
+        doc = Document(output_path)
+        print(f"Appending to existing file: {output_path}")
     else:
-        # Allow CLI overrides to take precedence
-        if args.title:
-            metadata["title"] = args.title
-        if args.date:
-            metadata["upload_date"] = args.date
-        if args.channel:
-            metadata["channel"] = args.channel
+        doc = Document()
+        print(f"Creating new file: {output_path}")
 
-    # Build output filename
-    safe_title = re.sub(r'[\\/*?:"<>|]', "", metadata["title"])[:80].strip()
-    default_name = f"{safe_title}.docx"
-    output_path = Path(args.output) if args.output else Path(default_name)
+    results = []
+    for i, url in enumerate(args.urls, 1):
+        print(f"\n[{i}/{len(args.urls)}] {url}")
+        try:
+            video_id = get_video_id(url)
+        except ValueError as e:
+            print(f"  Skipping — {e}")
+            results.append((url, False, str(e)))
+            continue
 
-    transcript = get_transcript(video_id)
+        print(f"  Video ID: {video_id}")
+        print("  Fetching metadata...")
+        metadata = get_video_metadata(url)
+        if metadata is None:
+            metadata = {
+                "title": args.title or f"YouTube Video ({video_id})",
+                "upload_date": args.date or "Unknown Date",
+                "description": "",
+                "channel": args.channel or "",
+            }
+        elif len(args.urls) == 1:
+            if args.title:   metadata["title"]       = args.title
+            if args.date:    metadata["upload_date"]  = args.date
+            if args.channel: metadata["channel"]      = args.channel
 
-    build_docx(metadata, transcript, output_path)
+        print("  Fetching transcript...")
+        try:
+            transcript = get_transcript(video_id)
+        except Exception as e:
+            print(f"  Transcript failed: {e}")
+            results.append((url, False, str(e)))
+            continue
 
-    print("\nDone!")
-    print(f"  Title   : {metadata['title']}")
-    print(f"  Date    : {metadata['upload_date']}")
-    print(f"  Entries : {len(transcript)}")
-    print(f"  File    : {output_path.resolve()}")
+        # Add a page break before each video except the very first item in a new doc
+        if len(doc.paragraphs) > 0 and any(p.text for p in doc.paragraphs):
+            _add_page_break(doc)
+
+        append_video_to_doc(doc, metadata, transcript)
+        doc.save(output_path)
+        print(f"  Saved → {output_path.resolve()}")
+        results.append((url, True, metadata["title"]))
+
+    # Summary
+    print("\n" + "=" * 60)
+    print(f"Output file: {output_path.resolve()}")
+    print(f"{'#':<4} {'Status':<8} Title / Error")
+    print("-" * 60)
+    for i, (url, ok, info) in enumerate(results, 1):
+        status = "OK" if ok else "FAILED"
+        print(f"{i:<4} {status:<8} {info}")
 
 
 if __name__ == "__main__":
